@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import Fuse from 'fuse.js';
 import { Html5QrcodeScanner } from 'html5-qrcode';
-import { WarehouseType, TransactionType, StockItem, Transaction, AppState } from './types';
+import { WarehouseType, TransactionType, StockItem, Transaction, AppState, Supplier } from './types';
 import { WAREHOUSES, INITIAL_DATA, SUGGESTED_UNITS } from './constants';
 import { getInventoryInsights } from './services/geminiService';
 
@@ -73,9 +73,10 @@ const Header: React.FC<{
 
 // شريط التنقل السفلي
 const BottomNav: React.FC<{ activeTab: string; setActiveTab: (tab: string) => void }> = ({ activeTab, setActiveTab }) => (
-  <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-4 py-3 flex justify-between items-center z-50 safe-area-bottom shadow-[0_-8px_30px_rgb(0,0,0,0.06)]">
+  <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 px-4 py-3 flex justify-between items-center z-50 safe-area-bottom shadow-[0_-8px_30px_rgb(0,0,0,0.06)] overflow-x-auto no-scrollbar">
     <NavItem icon="📊" label="الرئيسية" active={activeTab === 'home'} onClick={() => setActiveTab('home')} />
     <NavItem icon="🏢" label="المخازن" active={activeTab === 'warehouses'} onClick={() => setActiveTab('warehouses')} />
+    <NavItem icon="🤝" label="الموردين" active={activeTab === 'suppliers'} onClick={() => setActiveTab('suppliers')} />
     <NavItem icon="🔍" label="بحث" active={activeTab === 'search'} onClick={() => setActiveTab('search')} />
     <NavItem icon="📋" label="الجرد" active={activeTab === 'audit'} onClick={() => setActiveTab('audit')} />
     <NavItem icon="📜" label="السجل" active={activeTab === 'history'} onClick={() => setActiveTab('history')} />
@@ -138,6 +139,8 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [showTransactionForm, setShowTransactionForm] = useState(false);
   const [showNewItemForm, setShowNewItemForm] = useState(false);
+  const [editingItem, setEditingItem] = useState<StockItem | null>(null);
+  const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [activeTransactionType, setActiveTransactionType] = useState<TransactionType>(TransactionType.ADD);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -153,28 +156,46 @@ export default function App() {
     return saved ? JSON.parse(saved) : [];
   });
 
+  const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
+    const saved = localStorage.getItem('erp_v2_suppliers');
+    return saved ? JSON.parse(saved) : [];
+  });
+
   const [aiInsights, setAiInsights] = useState<string>('جاري تحليل المؤشرات الاستراتيجية للمخزون...');
 
   useEffect(() => {
     localStorage.setItem('erp_v2_inventory', JSON.stringify(inventory));
     localStorage.setItem('erp_v2_transactions', JSON.stringify(transactions));
-  }, [inventory, transactions]);
+    localStorage.setItem('erp_v2_suppliers', JSON.stringify(suppliers));
+  }, [inventory, transactions, suppliers]);
 
   useEffect(() => {
     if (activeTab === 'ai') {
-      getInventoryInsights({ inventory, transactions }).then(setAiInsights);
+      getInventoryInsights({ inventory, transactions, suppliers }).then(setAiInsights);
     }
   }, [activeTab, inventory, transactions]);
 
-  const handleTransaction = (data: Partial<Transaction> & { itemId: string; quantity: number; type: TransactionType }) => {
+  const handleTransaction = (data: Partial<Transaction> & { itemId: string; quantity: number; type: TransactionType; id?: string }) => {
     setInventory(prevInventory => {
-      const item = prevInventory.find(i => i.id === data.itemId);
+      // إذا كان تعديلاً لحركة سابقة، يجب أولاً عكس تأثير الحركة القديمة
+      let currentInventory = [...prevInventory];
+      if (data.id) {
+        const oldTrans = transactions.find(t => t.id === data.id);
+        if (oldTrans) {
+          const revertQty = (oldTrans.type === TransactionType.ADD || oldTrans.type === TransactionType.RETURN_TO_WH) ? -oldTrans.quantity : oldTrans.quantity;
+          currentInventory = currentInventory.map(i => 
+            i.id === oldTrans.itemId ? { ...i, quantity: Math.max(0, i.quantity + revertQty) } : i
+          );
+        }
+      }
+
+      const item = currentInventory.find(i => i.id === data.itemId);
       if (!item) return prevInventory;
 
       const qtyChange = (data.type === TransactionType.ADD || data.type === TransactionType.RETURN_TO_WH) ? data.quantity : -data.quantity;
       
-      const newTransaction: Transaction = {
-        id: Math.random().toString(36).substr(2, 9),
+      const transactionToSave: Transaction = {
+        id: data.id || Math.random().toString(36).substr(2, 9),
         itemId: item.id,
         itemCode: item.code,
         itemName: item.name,
@@ -183,7 +204,7 @@ export default function App() {
         quantity: data.quantity,
         priceAtTime: item.price,
         purchasePrice: data.purchasePrice,
-        date: Date.now(),
+        date: data.id ? (transactions.find(t => t.id === data.id)?.date || Date.now()) : Date.now(),
         notes: data.notes || '',
         user: 'أحمد محمود',
         receiptNumber: data.receiptNumber,
@@ -193,17 +214,29 @@ export default function App() {
         invoiceNumber: data.invoiceNumber
       };
 
-      setTransactions(prevTransactions => [newTransaction, ...prevTransactions]);
+      if (data.id) {
+        setTransactions(prevTransactions => prevTransactions.map(t => t.id === data.id ? transactionToSave : t));
+      } else {
+        setTransactions(prevTransactions => [transactionToSave, ...prevTransactions]);
+      }
 
-      return prevInventory.map(i => 
+      return currentInventory.map(i => 
         i.id === item.id ? { ...i, quantity: Math.max(0, i.quantity + qtyChange), lastUpdated: Date.now() } : i
       );
     });
     
     setShowTransactionForm(false);
+    setEditingTransaction(null);
   };
 
-  const handleCreateNewItem = (data: Omit<StockItem, 'id' | 'lastUpdated'>) => {
+  const handleCreateNewItem = (data: Omit<StockItem, 'id' | 'lastUpdated'> & { id?: string }) => {
+    if (data.id) {
+      setInventory(prev => prev.map(item => item.id === data.id ? { ...item, ...data, lastUpdated: Date.now() } : item));
+      setShowNewItemForm(false);
+      setEditingItem(null);
+      return;
+    }
+
     const newItem: StockItem = {
       ...data,
       id: Math.random().toString(36).substr(2, 9),
@@ -278,13 +311,35 @@ export default function App() {
   }, [inventory, globalSearch]);
 
   const renderContent = () => {
-    if (showNewItemForm) return <NewItemForm onSubmit={handleCreateNewItem} onImport={handleImportItems} onCancel={() => setShowNewItemForm(false)} existingCodes={inventory.map(i => i.code)} initialWarehouse={selectedWarehouse || WarehouseType.ALUMINUM} />;
-    if (showTransactionForm) return <TransactionForm onSubmit={handleTransaction} onCancel={() => setShowTransactionForm(false)} initialType={activeTransactionType} inventory={inventory} selectedWarehouse={selectedWarehouse} />;
+    if (showNewItemForm || editingItem) return <NewItemForm 
+      onSubmit={handleCreateNewItem} 
+      onImport={handleImportItems} 
+      onCancel={() => { setShowNewItemForm(false); setEditingItem(null); }} 
+      existingCodes={inventory.map(i => i.code)} 
+      initialWarehouse={selectedWarehouse || WarehouseType.ALUMINUM} 
+      suppliers={suppliers}
+      item={editingItem || undefined}
+    />;
+
+    if (showTransactionForm || editingTransaction) return <TransactionForm 
+      onSubmit={handleTransaction} 
+      onCancel={() => { setShowTransactionForm(false); setEditingTransaction(null); }} 
+      initialType={activeTransactionType} 
+      inventory={inventory} 
+      selectedWarehouse={selectedWarehouse}
+      initialData={editingTransaction || undefined}
+    />;
     
     if (selectedItemId) {
         const item = inventory.find(i => i.id === selectedItemId);
         const itemTransactions = transactions.filter(t => t.itemId === selectedItemId);
-        return <StockCard item={item!} transactions={itemTransactions} onBack={() => setSelectedItemId(null)} />;
+        return <StockCard 
+          item={item!} 
+          transactions={itemTransactions} 
+          onBack={() => setSelectedItemId(null)} 
+          suppliers={suppliers} 
+          onEdit={() => setEditingItem(item!)}
+        />;
     }
 
     if (selectedWarehouse) return <WarehouseDetail 
@@ -297,11 +352,12 @@ export default function App() {
     />;
 
     switch (activeTab) {
-      case 'home': return <Dashboard state={{ inventory, transactions }} onQuickAction={(type) => { setActiveTransactionType(type); setShowTransactionForm(true); }} onAddNew={() => setShowNewItemForm(true)} onSelectItem={setSelectedItemId} />;
+      case 'home': return <Dashboard state={{ inventory, transactions, suppliers } as AppState} onQuickAction={(type) => { setActiveTransactionType(type); setShowTransactionForm(true); }} onAddNew={() => setShowNewItemForm(true)} onSelectItem={setSelectedItemId} />;
       case 'warehouses': return <WarehouseGrid onSelect={setSelectedWarehouse} inventory={inventory} />;
+      case 'suppliers': return <SupplierManagement suppliers={suppliers} setSuppliers={setSuppliers} inventory={inventory} />;
       case 'search': return <AdvancedSearch inventory={inventory} onSelectItem={setSelectedItemId} />;
       case 'audit': return <InventoryAudit inventory={inventory} transactions={transactions} />;
-      case 'history': return <TransactionHistory transactions={transactions} />;
+      case 'history': return <TransactionHistory transactions={transactions} onEdit={setEditingTransaction} />;
       case 'ai': return <AiInsights content={aiInsights} />;
       default: return <Dashboard state={{ inventory, transactions }} onQuickAction={() => {}} onAddNew={() => {}} onSelectItem={setSelectedItemId} />;
     }
@@ -332,7 +388,7 @@ export default function App() {
         <main className="p-4 space-y-4 max-w-md mx-auto">
           {renderContent()}
         </main>
-        {!(showTransactionForm || showNewItemForm) && <BottomNav activeTab={activeTab} setActiveTab={setActiveTab} />}
+        {!(showTransactionForm || showNewItemForm || editingItem || editingTransaction) && <BottomNav activeTab={activeTab} setActiveTab={setActiveTab} />}
         {showScanner && (
           <BarcodeScanner 
             onScan={(code) => {
@@ -377,10 +433,11 @@ const Dashboard: React.FC<{ state: AppState; onQuickAction: (t: TransactionType)
             </button>
           </div>
           
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-4 gap-2">
             <StatBox label="الأصناف" value={state.inventory.length} color="text-white" />
             <StatBox label="النواقص" value={lowStockItems.length} color="text-rose-400" />
-            <StatBox label="عمليات (اليوم)" value={state.transactions.filter(t => new Date(t.date).toDateString() === new Date().toDateString()).length} color="text-blue-300" />
+            <StatBox label="الموردين" value={state.suppliers.length} color="text-emerald-400" />
+            <StatBox label="عمليات" value={state.transactions.filter(t => new Date(t.date).toDateString() === new Date().toDateString()).length} color="text-blue-300" />
           </div>
         </div>
       </section>
@@ -434,7 +491,8 @@ const Dashboard: React.FC<{ state: AppState; onQuickAction: (t: TransactionType)
 };
 
 // كارت الصنف التفصيلي
-const StockCard: React.FC<{ item: StockItem; transactions: Transaction[]; onBack: () => void }> = ({ item, transactions, onBack }) => {
+const StockCard: React.FC<{ item: StockItem; transactions: Transaction[]; onBack: () => void; suppliers?: Supplier[] }> = ({ item, transactions, onBack, suppliers }) => {
+    const itemSupplier = suppliers?.find(s => s.id === item.supplierId);
     const stats = useMemo(() => {
         const opening = transactions.find(t => t.notes?.includes('رصيد'))?.quantity || 0;
         const adds = transactions.filter(t => t.type === TransactionType.ADD && !t.notes?.includes('رصيد')).reduce((a, b) => a + b.quantity, 0);
@@ -459,6 +517,12 @@ const StockCard: React.FC<{ item: StockItem; transactions: Transaction[]; onBack
                             )}
                         </div>
                         <p className="text-[10px] font-mono font-bold text-slate-400 tracking-widest">{item.code}</p>
+                        {itemSupplier && (
+                            <p className="text-[9px] font-black text-blue-600 mt-1 flex items-center gap-1">
+                                <span>🤝 المورد:</span>
+                                <span>{itemSupplier.name}</span>
+                            </p>
+                        )}
                     </div>
                 </div>
                 <div className="grid grid-cols-2 gap-4 pt-4 border-t border-slate-50">
@@ -1341,7 +1405,7 @@ const TransactionForm: React.FC<{ onSubmit: (data: any) => void; onCancel: () =>
 };
 
 // نموذج إضافة صنف جديد
-const NewItemForm: React.FC<{ onSubmit: (data: any) => void; onImport: (items: any[]) => void; onCancel: () => void; existingCodes: string[]; initialWarehouse: WarehouseType; }> = ({ onSubmit, onImport, onCancel, existingCodes, initialWarehouse }) => {
+const NewItemForm: React.FC<{ onSubmit: (data: any) => void; onImport: (items: any[]) => void; onCancel: () => void; existingCodes: string[]; initialWarehouse: WarehouseType; suppliers?: Supplier[]; }> = ({ onSubmit, onImport, onCancel, existingCodes, initialWarehouse, suppliers }) => {
   const [formData, setFormData] = useState({ 
     code: '', 
     name: '', 
@@ -1351,7 +1415,8 @@ const NewItemForm: React.FC<{ onSubmit: (data: any) => void; onImport: (items: a
     unit: 'قطعة', 
     productUsage: '', 
     price: '',
-    dateAdded: new Date().toISOString().split('T')[0]
+    dateAdded: new Date().toISOString().split('T')[0],
+    supplierId: ''
   });
   const [errors, setErrors] = useState<{code?: string; name?: string; reorder?: string}>({});
   const [isSuccess, setIsSuccess] = useState(false);
@@ -1506,14 +1571,15 @@ const NewItemForm: React.FC<{ onSubmit: (data: any) => void; onImport: (items: a
           </select>
         </div>
         <div className="space-y-1">
-          <label className="text-[9px] font-black text-slate-500 mr-2 uppercase">تكلفة الوحدة (ERP)</label>
-          <input 
-            type="number" 
-            value={formData.price} 
-            onChange={e => setFormData({...formData, price: e.target.value})} 
-            className="w-full p-4 rounded-2xl bg-slate-50 border-none font-black text-xs shadow-inner" 
-            placeholder="0.00 ج.م" 
-          />
+          <label className="text-[10px] font-black text-slate-500 mr-2 uppercase">المورد</label>
+          <select 
+            value={formData.supplierId}
+            onChange={e => setFormData({...formData, supplierId: e.target.value})}
+            className="w-full p-4 rounded-2xl bg-slate-50 border-none font-black text-[10px] focus:ring-4 focus:ring-blue-100 transition-all shadow-inner"
+          >
+            <option value="">اختر مورد (اختياري)</option>
+            {suppliers?.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
         </div>
       </div>
 
@@ -1586,6 +1652,157 @@ const NewItemForm: React.FC<{ onSubmit: (data: any) => void; onImport: (items: a
       <div className="pt-6 flex gap-4">
         <button onClick={handleSubmit} className="flex-[2] bg-gradient-to-r from-blue-700 to-indigo-800 text-white py-5 px-8 rounded-2xl font-black shadow-2xl shadow-blue-900/40 active:scale-95 transition-all">اعتماد بطاقة الصنف</button>
         <button onClick={onCancel} className="flex-1 bg-slate-100 text-slate-600 py-5 rounded-2xl font-black hover:bg-slate-200 transition-colors">إلغاء</button>
+      </div>
+    </div>
+  );
+};
+
+// مكون إدارة الموردين
+const SupplierManagement: React.FC<{ suppliers: Supplier[]; setSuppliers: React.Dispatch<React.SetStateAction<Supplier[]>>; inventory: StockItem[] }> = ({ suppliers, setSuppliers, inventory }) => {
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newSupplier, setNewSupplier] = useState<Partial<Supplier>>({ name: '', contactPerson: '', phone: '', category: '', rating: 5 });
+
+  const handleAddSupplier = () => {
+    if (!newSupplier.name || !newSupplier.phone) {
+      alert('يرجى إدخال اسم المورد ورقم الهاتف');
+      return;
+    }
+    const supplier: Supplier = {
+      id: Math.random().toString(36).substr(2, 9),
+      name: newSupplier.name!,
+      contactPerson: newSupplier.contactPerson || '',
+      phone: newSupplier.phone!,
+      email: newSupplier.email,
+      address: newSupplier.address,
+      category: newSupplier.category || 'عام',
+      rating: newSupplier.rating || 5,
+      notes: newSupplier.notes
+    };
+    setSuppliers([...suppliers, supplier]);
+    setShowAddForm(false);
+    setNewSupplier({ name: '', contactPerson: '', phone: '', category: '', rating: 5 });
+  };
+
+  const deleteSupplier = (id: string) => {
+    if (confirm('هل أنت متأكد من حذف هذا المورد؟')) {
+      setSuppliers(suppliers.filter(s => s.id !== id));
+    }
+  };
+
+  return (
+    <div className="space-y-6 animate-in fade-in duration-500 pb-20">
+      <div className="flex justify-between items-center bg-white p-5 rounded-[2.5rem] shadow-sm border border-slate-100">
+        <div>
+          <h2 className="text-sm font-black text-slate-800">إدارة الموردين</h2>
+          <p className="text-[10px] font-bold text-slate-400">قائمة شركاء العمل والتوريد</p>
+        </div>
+        <button 
+          onClick={() => setShowAddForm(true)}
+          className="bg-blue-600 text-white px-4 py-2 rounded-xl text-[10px] font-black shadow-lg shadow-blue-500/30 active:scale-95 transition-all"
+        >
+          + مورد جديد
+        </button>
+      </div>
+
+      {showAddForm && (
+        <div className="bg-white p-6 rounded-[2.5rem] shadow-xl border border-blue-100 space-y-4 animate-in zoom-in-95 duration-300">
+          <h3 className="text-sm font-black text-slate-800 text-center">إضافة مورد جديد</h3>
+          <div className="grid grid-cols-2 gap-3">
+            <input 
+              type="text" 
+              placeholder="اسم المورد*" 
+              value={newSupplier.name}
+              onChange={e => setNewSupplier({...newSupplier, name: e.target.value})}
+              className="w-full p-3 rounded-xl bg-slate-50 border-none text-[10px] font-black"
+            />
+            <input 
+              type="text" 
+              placeholder="المسؤول" 
+              value={newSupplier.contactPerson}
+              onChange={e => setNewSupplier({...newSupplier, contactPerson: e.target.value})}
+              className="w-full p-3 rounded-xl bg-slate-50 border-none text-[10px] font-black"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <input 
+              type="text" 
+              placeholder="رقم الهاتف*" 
+              value={newSupplier.phone}
+              onChange={e => setNewSupplier({...newSupplier, phone: e.target.value})}
+              className="w-full p-3 rounded-xl bg-slate-50 border-none text-[10px] font-black"
+            />
+            <input 
+              type="text" 
+              placeholder="التصنيف" 
+              value={newSupplier.category}
+              onChange={e => setNewSupplier({...newSupplier, category: e.target.value})}
+              className="w-full p-3 rounded-xl bg-slate-50 border-none text-[10px] font-black"
+            />
+          </div>
+          <textarea 
+            placeholder="ملاحظات إضافية..." 
+            value={newSupplier.notes}
+            onChange={e => setNewSupplier({...newSupplier, notes: e.target.value})}
+            className="w-full p-3 rounded-xl bg-slate-50 border-none text-[10px] font-black min-h-[80px]"
+          />
+          <div className="flex gap-3">
+            <button onClick={handleAddSupplier} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-black text-[10px]">حفظ المورد</button>
+            <button onClick={() => setShowAddForm(false)} className="flex-1 bg-slate-100 text-slate-500 py-3 rounded-xl font-black text-[10px]">إلغاء</button>
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-3">
+        {suppliers.length > 0 ? suppliers.map(s => {
+          const suppliedItems = inventory.filter(i => i.supplierId === s.id);
+          return (
+            <div key={s.id} className="bg-white p-5 rounded-[2rem] shadow-sm border border-slate-100 space-y-4">
+              <div className="flex justify-between items-start">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center text-xl shadow-inner">🤝</div>
+                  <div>
+                    <h4 className="text-xs font-black text-slate-800">{s.name}</h4>
+                    <p className="text-[9px] font-bold text-slate-400">{s.category} • {s.contactPerson}</p>
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  {[1,2,3,4,5].map(star => (
+                    <span key={star} className={`text-[10px] ${star <= s.rating ? 'text-amber-400' : 'text-slate-200'}`}>★</span>
+                  ))}
+                </div>
+              </div>
+              
+              <div className="flex justify-between items-center pt-3 border-t border-slate-50">
+                <div className="flex gap-4">
+                  <div className="text-center">
+                    <p className="text-[8px] font-black text-slate-400 uppercase">الأصناف</p>
+                    <p className="text-xs font-black text-slate-700">{suppliedItems.length}</p>
+                  </div>
+                  <div className="text-center">
+                    <p className="text-[8px] font-black text-slate-400 uppercase">الهاتف</p>
+                    <p className="text-[10px] font-black text-blue-600">{s.phone}</p>
+                  </div>
+                </div>
+                <button onClick={() => deleteSupplier(s.id)} className="text-rose-500 text-[10px] font-black p-2">حذف</button>
+              </div>
+
+              {suppliedItems.length > 0 && (
+                <div className="bg-slate-50 p-3 rounded-xl space-y-1">
+                  <p className="text-[8px] font-black text-slate-400 uppercase mb-1">الأصناف الموردة:</p>
+                  <div className="flex flex-wrap gap-1">
+                    {suppliedItems.map(i => (
+                      <span key={i.id} className="text-[8px] bg-white border border-slate-100 px-2 py-0.5 rounded-md font-bold text-slate-600">{i.name}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        }) : (
+          <div className="bg-white p-12 rounded-[3rem] border-2 border-dashed border-slate-100 text-center">
+            <p className="text-slate-300 font-black text-xs">لا يوجد موردين مسجلين حالياً</p>
+          </div>
+        )}
       </div>
     </div>
   );

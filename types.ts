@@ -30,6 +30,7 @@ export interface StockItem {
   productUsage?: string;
   dateAdded: number;
   lastUpdated: number;
+  supplierId?: string;
 }
 
 export interface Transaction {
@@ -55,6 +56,19 @@ export interface Transaction {
 export interface AppState {
   inventory: StockItem[];
   transactions: Transaction[];
+  suppliers: Supplier[];
+}
+
+export interface Supplier {
+  id: string;
+  name: string;
+  contactPerson: string;
+  phone: string;
+  email?: string;
+  address?: string;
+  category: string;
+  rating: number; // 1-5
+  notes?: string;
 }
 
 export interface AdvancedFilters {
