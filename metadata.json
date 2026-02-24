@@ -1,0 +1,7 @@
+{
+  "name": "مخزن الخامات ZamZam for industry engineering",
+  "description": "نظام متقدم لإدارة 9 مخازن خامات أساسية مع ميزات الإضافة، الصرف، والارتجاع، مصمم خصيصاً للهواتف المحمولة.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
